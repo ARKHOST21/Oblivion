@@ -22,20 +22,27 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-/// Lowercase hex decoding; None on bad input or odd length.
+/// Lowercase hex decoding; None on bad input or odd length. Works on
+/// bytes so non-ASCII input is rejected instead of panicking.
 pub fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    let s = s.trim();
-    if s.len() % 2 != 0 {
+    let b = s.as_bytes();
+    if b.len() % 2 != 0 {
         return None;
     }
-    let mut out = Vec::with_capacity(s.len() / 2);
-    let chars: Vec<char> = s.chars().collect();
-    for pair in chars.chunks(2) {
-        let hi = pair[0].to_digit(16)?;
-        let lo = pair[1].to_digit(16)?;
-        out.push((hi * 16 + lo) as u8);
+    fn digit(c: u8) -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
     }
-    Some(out)
+    b.chunks_exact(2)
+        .map(|p| match (digit(p[0]), digit(p[1])) {
+            (Some(hi), Some(lo)) => Some(hi * 16 + lo),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Random 12-hex-char token used for maze URLs.

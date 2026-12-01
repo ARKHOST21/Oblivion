@@ -8,6 +8,7 @@ OBLIVION="../target/release/oblivion"
 
 python3 -m http.server 8090 --directory origin >/dev/null 2>&1 & ORIGIN=$!
 $OBLIVION --listen 127.0.0.1:8991 --no-stream --real-ip-header X-Forwarded-For \
+    --stats-token demotoken \
     --secret-file /tmp/oblivion-demo-secret.key >/dev/null 2>&1 & OBV=$!
 python3 front-standin.py >/dev/null 2>&1 & FRONT=$!
 trap 'kill $ORIGIN $OBV $FRONT 2>/dev/null || true' EXIT
@@ -42,5 +43,6 @@ curl -s -b "$JAR" -c "$JAR" "$F/t/escape" >/dev/null || true
 curl -s -b "$JAR" "$F/about.html" | grep -o '<h1>[^<]*</h1>' || true
 
 echo "[7] stats:"
-curl -s http://127.0.0.1:8991/stats || true
+echo "    without token:  HTTP $(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8991/stats)"
+echo "    with token:     $(curl -s -H 'X-Obv-Token: demotoken' http://127.0.0.1:8991/stats)"
 echo

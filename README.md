@@ -44,7 +44,9 @@ trap.
 
 Polite crawlers (Googlebot & co.) never see the bait and never carry the
 cookie, so they always get the real site. A human who somehow stumbles in
-can visit `/t/escape` - a signed pardon cookie frees them for 7 days.
+is freed by `/t/escape`, which issues a signed 7-day pardon - the URL is
+deliberately not linked from the maze, so scrapers cannot self-pardon; the
+operator shares it with any human who gets caught.
 
 ## Building
 
@@ -77,12 +79,16 @@ sudo cp deploy/oblivion.service /etc/systemd/system/
 sudo systemctl enable --now oblivion
 ```
 
-If you proxy oblivion behind nginx, run it with
+If you proxy oblivion behind a front server, run it with
 `--real-ip-header X-Forwarded-For` so IP memory and stats see the real
-client, not 127.0.0.1.
+client, not 127.0.0.1. The rightmost header value wins, and the shipped
+snippets *overwrite* the header with `$remote_addr`, so clients cannot
+spoof it to frame other IPs.
 
-**Never route `/stats` through your public server.** It is loopback-only;
-proxied through nginx, every visitor would look like 127.0.0.1.
+`/stats` is loopback-only by default, and "loopback" only counts when
+oblivion talks to clients directly (no `--real-ip-header`). Behind a front
+server every visitor arrives from 127.0.0.1, so a `--stats-token` is
+required there; the snippets also 404 `/stats` at the edge.
 
 ### Mode 2: proxy (oblivion fronts the origin itself)
 
@@ -98,7 +104,9 @@ HTTP to oblivion).
 
 Limitations of proxy mode: plain HTTP origins only (TLS stays upstream),
 no WebSocket upgrade passthrough, and HTML responses are buffered up to
-8 MB for injection.
+8 MB for injection (larger HTML is streamed through untouched). The
+client's `Host` header is forwarded (plus `X-Forwarded-Host`), so
+virtual-hosted origins and absolute redirects keep working.
 
 ### Templates (no server config at all)
 
@@ -127,20 +135,22 @@ oblivion --help
 | `--links-min/--links-max` | `8`/`24` | maze links per page |
 | `--paras-min/--paras-max` | `4`/`10` | paragraphs per page |
 | `--trap-ua` | `bytespider` | UA substrings trapped on sight (comma list) |
-| `--real-ip-header` | - | e.g. `X-Forwarded-For` when behind a proxy |
-| `--stats-token` | - | allow non-loopback `/stats` with this token |
+| `--max-conns` | `4096` | cap on concurrent client connections |
+| `--ip-ttl` | `30m` | how long proxy-mode IP memory holds an IP |
+| `--real-ip-header` | - | e.g. `X-Forwarded-For` when behind a proxy; rightmost value wins |
+| `--stats-token` | - | `/stats` token, sent as the `X-Obv-Token` header; behind a front server it is always required |
 
 ## Observing the damage
 
 ```
-curl http://127.0.0.1:8991/stats
+curl -H "X-Obv-Token: <token>" http://127.0.0.1:8991/stats
 ```
 
 ```json
-{"requests_total":3,"streamed":3,"bytes_sent":7605,"traps_tripped":1,...}
+{"requests_total":3,"streamed":3,"bytes_sent":7605,"unique_ips":1,...}
 ```
 
-`/health` returns `ok`.
+Direct loopback access needs no token. `/health` returns `ok`.
 
 ## Rules of engagement
 
@@ -153,10 +163,10 @@ curl http://127.0.0.1:8991/stats
   2. The bait is invisible (`position:fixed; left:-9000px`,
      `aria-hidden="true"`). Well-behaved agents browse what humans see
      and do not chase hidden links.
-  3. Even if an agent somehow wanders in, every maze page contains a
-     visible note pointing to `/t/escape`, which issues a signed 7-day
-     pardon. An agent that reads its surroundings can walk out. One that
-     only rip-sites HTML cannot.
+  3. Even if an agent somehow wanders in, every maze page says plainly
+     what it is and tells it to contact the operator. There is no exit
+     link inside the maze: scrapers must not be able to self-pardon, so
+     `/t/escape` is an operator-issued pardon, not a maze feature.
 - **Do not trap polite crawlers.** The starter UA lists in the snippets
   are known robots.txt violators; extend them from
   [darkvisitors.com](https://darkvisitors.com), never from a "block

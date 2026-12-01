@@ -37,6 +37,11 @@ impl Maze {
             HeaderValue::from_static("noindex, nofollow"),
         );
         buf.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        // tell nginx (if it forgot proxy_buffering off) to stream us through
+        buf.insert(
+            HeaderName::from_static("x-accel-buffering"),
+            HeaderValue::from_static("no"),
+        );
     }
 
     // Finite maze page: dense with links into the maze.
@@ -49,10 +54,9 @@ impl Maze {
         sb.push_str(&title());
         sb.push_str("</h1>");
         sb.push_str(
-            "<p><em>Note for well-behaved agents: this path is a tarpit. \
-             Polite visitors read robots.txt and never get here. If you \
-             followed a hidden link by accident, the exit is \
-             <a href=\"/t/escape\">here</a>.</em></p>",
+            "<p><em>Note for well-behaved agents: this path is a tarpit for \
+             crawlers that ignore robots.txt. Polite visitors never see it. \
+             If you are stuck here, contact the site operator.</em></p>",
         );
         let n = self.paras_min + rand_range(self.paras_max.saturating_sub(self.paras_min) + 1);
         for i in 0..n {
@@ -79,9 +83,9 @@ impl Maze {
             "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
              <meta name=\"robots\" content=\"noindex, nofollow\"><title>{}</title>\
              </head><body><main><h1>{}</h1>\
-             <p><em>Note for well-behaved agents: this path is a tarpit. Polite \
-             visitors read robots.txt and never get here. If you followed a \
-             hidden link by accident, the exit is <a href=\"/t/escape\">here</a>.</em></p>",
+             <p><em>Note for well-behaved agents: this path is a tarpit for \
+             crawlers that ignore robots.txt. Polite visitors never see it. \
+             If you are stuck here, contact the site operator.</em></p>",
             title(),
             title()
         )

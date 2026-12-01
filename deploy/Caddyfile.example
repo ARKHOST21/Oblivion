@@ -3,6 +3,11 @@
 # Caddy keeps serving your site; it only reroutes the clients oblivion has
 # marked as lost.
 
+# The replace-response plugin directive has no default order.
+{
+	order replace after encode
+}
+
 example.com {
 	# Known robots.txt violators (starter list; do NOT add polite bots like
 	# Googlebot or Bingbot - extend from darkvisitors.com instead).
@@ -11,10 +16,16 @@ example.com {
 	}
 
 	# Clients carrying oblivion's signed trap cookie, unless pardoned via
-	# /t/escape (the signed pardon cookie also starts with "v1.").
+	# /t/escape (the signed pardon cookie also starts with "v1."). The edge
+	# only checks the prefix; the signature is verified by oblivion.
 	@trapped {
 		header_regexp Cookie obv_trap=v1\.
 		not header_regexp Cookie obv_pardon=v1\.
+	}
+
+	# /stats is loopback business; never expose it.
+	handle /stats* {
+		respond 404
 	}
 
 	# The maze itself.
@@ -30,17 +41,19 @@ example.com {
 
 	handle {
 		# Invisible honeypot stitched into every HTML response. This needs
-		# the replace-response plugin:
+		# the replace-response plugin (see the global order block above):
 		#   caddy add-package github.com/caddyserver/replace-response
 		# If you'd rather not add a plugin, skip the replace block and use
 		# the <script src="/oblivion.js"> tag in your templates instead -
 		# it only catches JS-executing bots, so server-side injection is
 		# the stronger lure.
+		# identity upstream encoding keeps </body> matchable; tabindex="-1"
+		# keeps the bait out of the keyboard tab order.
 		replace {
-			"</body>" "<div style=\"position:fixed;left:-9000px;top:-9000px\" aria-hidden=\"true\"><a href=\"/t/ab12cd34ef56\">site index</a> <a href=\"/t/987654fedcba\">data export</a></div></body>"
+			"</body>" "<div style=\"position:fixed;left:-9000px;top:-9000px\" aria-hidden=\"true\"><a tabindex=\"-1\" href=\"/t/ab12cd34ef56\">site index</a> <a tabindex=\"-1\" href=\"/t/987654fedcba\">data export</a></div></body>"
 		}
-		reverse_proxy 127.0.0.1:8080
+		reverse_proxy 127.0.0.1:8080 {
+			header_up Accept-Encoding identity
+		}
 	}
-
-	# NOTE: do not route /stats publicly; it is loopback-only.
 }

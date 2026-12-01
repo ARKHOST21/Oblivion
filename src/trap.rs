@@ -1,6 +1,5 @@
 use std::collections::HashMap;
-use std::net::SocketAddr;
-use std::sync::atomic::Ordering;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -21,7 +20,10 @@ use crate::util::hex_decode;
 
 const TRAP_PREFIX: &str = "v1.";
 const PARDON_TTL: u64 = 7 * 24 * 3600;
-const IP_TTL: Duration = Duration::from_secs(24 * 3600);
+
+// Bound on the IP-memory map: enough for a long bot storm, small enough
+// that a spoofed-header flood cannot grow memory without limit.
+const IP_MAP_CAP: usize = 100_000;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -31,8 +33,10 @@ pub struct Trap {
     pardon_cookie: String,
     trap_ua: Vec<String>,
     real_ip_header: Option<String>,
+    ip_ttl: Duration,
+    sidecar: bool, // sidecar mode never reads IP memory, so never writes it
     stats: Arc<Stats>,
-    ips: Arc<Mutex<HashMap<String, Instant>>>,
+    ips: Arc<Mutex<HashMap<IpAddr, Instant>>>,
 }
 
 impl Trap {
@@ -42,6 +46,8 @@ impl Trap {
         pardon_cookie: String,
         trap_ua: Vec<String>,
         real_ip_header: Option<String>,
+        ip_ttl: Duration,
+        sidecar: bool,
         stats: Arc<Stats>,
     ) -> Self {
         let ips = Arc::new(Mutex::new(HashMap::new()));
@@ -59,6 +65,8 @@ impl Trap {
             pardon_cookie,
             trap_ua,
             real_ip_header,
+            ip_ttl,
+            sidecar,
             stats,
             ips,
         }
@@ -93,7 +101,9 @@ impl Trap {
         Some(pl)
     }
 
-    // Mark flags the client as caught: a signed cookie plus best-effort IP memory.
+    // Mark flags the client as caught: a signed cookie always, plus
+    // best-effort IP memory in proxy mode (sidecar never reads it, so
+    // sidecar never writes it).
     pub fn mark(&self, headers: &mut HeaderMap, ip: &str) {
         let mut pl = [0u8; 9];
         rand::rng().fill_bytes(&mut pl);
@@ -106,17 +116,20 @@ impl Trap {
             ))
             .unwrap(),
         );
-        self.ips
-            .lock()
-            .unwrap()
-            .insert(ip.to_string(), Instant::now() + IP_TTL);
-        if self.stats.saw_ip(ip) {
-            self.stats.traps_tripped.fetch_add(1, Ordering::Relaxed);
+        if !self.sidecar {
+            if let Ok(addr) = ip.parse::<IpAddr>() {
+                let mut map = self.ips.lock().unwrap();
+                if map.len() < IP_MAP_CAP || map.contains_key(&addr) {
+                    map.insert(addr, Instant::now() + self.ip_ttl);
+                }
+            }
         }
+        self.stats.saw_ip(ip);
     }
 
-    // Pardon is the human escape hatch: clears the trap and issues a signed
-    // pardon that the front server can route on.
+    // Pardon is the operator's escape hatch for a stuck human: clears the
+    // trap and issues a signed pardon the front server can route on.
+    // Nothing in the maze links here; share the URL yourself.
     pub fn pardon(&self, headers: &mut HeaderMap) {
         headers.append(
             SET_COOKIE,
@@ -127,7 +140,7 @@ impl Trap {
         headers.append(
             SET_COOKIE,
             HeaderValue::from_str(&format!(
-                "{}={}; Path=/; Max-Age={PARDON_TTL}",
+                "{}={}; Path=/; Max-Age={PARDON_TTL}; HttpOnly; SameSite=Lax",
                 self.pardon_cookie, val
             ))
             .unwrap(),
@@ -162,7 +175,13 @@ impl Trap {
         let ip = self.client_ip(req, peer);
         let held = {
             let map = self.ips.lock().unwrap();
-            map.get(&ip).map(|exp| *exp > Instant::now()).unwrap_or(false)
+            match ip.parse::<IpAddr>() {
+                Ok(addr) => map
+                    .get(&addr)
+                    .map(|exp| *exp > Instant::now())
+                    .unwrap_or(false),
+                Err(_) => false,
+            }
         };
         if held {
             return true;
@@ -176,15 +195,15 @@ impl Trap {
         self.trap_ua.iter().any(|s| !s.is_empty() && ua.contains(s))
     }
 
-    pub fn client_ip(
-        &self,
-        req: &Request<hyper::body::Incoming>,
-        peer: SocketAddr,
-    ) -> String {
+    // The client's IP. With --real-ip-header, the RIGHTMOST value wins:
+    // your front server must overwrite the header with the real client IP
+    // (the shipped snippets do), so the rightmost entry is the one it set
+    // and earlier entries cannot be spoofed into framing other IPs.
+    pub fn client_ip(&self, req: &Request<hyper::body::Incoming>, peer: SocketAddr) -> String {
         if let Some(h) = &self.real_ip_header {
             if let Some(v) = req.headers().get(h.as_str()).and_then(|v| v.to_str().ok()) {
-                if let Some(first) = v.split(',').next() {
-                    let f = first.trim();
+                if let Some(last) = v.rsplit(',').next() {
+                    let f = last.trim();
                     if !f.is_empty() {
                         return f.to_string();
                     }

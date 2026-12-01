@@ -24,8 +24,8 @@ ORIGIN = ("127.0.0.1", 8090)
 # the exact div from the nginx sub_filter line
 HONEYPOT = (
     '<div style="position:fixed;left:-9000px;top:-9000px" aria-hidden="true">'
-    '<a href="/t/ab12cd34ef56">site index</a> '
-    '<a href="/t/987654fedcba">data export</a></div></body>'
+    '<a tabindex="-1" href="/t/ab12cd34ef56">site index</a> '
+    '<a tabindex="-1" href="/t/987654fedcba">data export</a></div></body>'
 )
 BAD_UA = re.compile(r"bytespider|omgilibot|dataforseo", re.I)
 HOP = {"host", "connection", "accept-encoding", "transfer-encoding", "content-length"}
@@ -77,7 +77,7 @@ class Front(BaseHTTPRequestHandler):
             ctype = next((v for k, v in resp_headers if k.lower() == "content-type"), "")
             if "text/html" in ctype.lower() and len(data) < 8 << 20:
                 low = data.lower()
-                i = low.find(b"</body>")
+                i = low.rfind(b"</body>")  # last </body>, as oblivion does
                 honeypot = HONEYPOT.encode()
                 data = data[:i] + honeypot + data[i + 7:] if i >= 0 else data + honeypot
 

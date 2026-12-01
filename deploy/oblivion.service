@@ -9,6 +9,12 @@
 #   --mode proxy --origin http://127.0.0.1:8080
 # (then point nginx/caddy/apache at oblivion instead of the origin, or run
 # oblivion alone with TLS terminated upstream of it).
+#
+# IMPORTANT for proxy mode behind a front server: add
+#   --real-ip-header X-Forwarded-For
+# AND make the front server OVERWRITE the header with the real client IP
+# (the shipped snippets do). Without it, every visitor looks like
+# 127.0.0.1 and a single bot landing on /t/ would trap everyone at once.
 
 [Unit]
 Description=Oblivion web tarpit
@@ -23,6 +29,7 @@ ExecStart=/usr/local/bin/oblivion \
     --secret-file /var/lib/oblivion/secret.key
 Restart=on-failure
 RestartSec=5
+LimitNOFILE=16384
 DynamicUser=yes
 StateDirectory=oblivion
 NoNewPrivileges=yes

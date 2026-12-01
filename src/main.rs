@@ -16,7 +16,8 @@ use hyper::body::{Bytes, Incoming};
 use hyper::header::CONTENT_TYPE;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use tokio::sync::Semaphore;
 
 use crate::maze::Maze;
 use crate::proxy::OriginProxy;
@@ -34,11 +35,12 @@ USAGE: oblivion [FLAGS]
   --listen <addr>        listen address (default 127.0.0.1:8991)
   --mode <sidecar|proxy> sidecar: front server routes to oblivion (default)
                          proxy: oblivion fronts the origin directly
-  --origin <url>         origin to protect in proxy mode (http://127.0.0.1:8080)
+  --origin <url>         origin to protect in proxy mode (http://127.0.0.1:8080,
+                         plain HTTP only; terminate TLS upstream)
   --secret-file <path>   HMAC secret file (default: XDG state dir)
   --trap-cookie <name>   cookie marking trapped clients (obv_trap)
   --pardon-cookie <name> signed pardon cookie for humans (obv_pardon)
-  --no-stream            finite maze pages instead of endless streams
+  --no-stream[=false]    finite maze pages instead of endless streams
   --stream-cap <dur>     max duration of one streamed response (90s)
   --drip-min <dur>       min pause between streamed paragraphs (80ms)
   --drip-max <dur>       max pause between streamed paragraphs (400ms)
@@ -46,9 +48,15 @@ USAGE: oblivion [FLAGS]
   --links-max <n>        max maze links per page (24)
   --paras-min <n>        min paragraphs per maze page (4)
   --paras-max <n>        max paragraphs per maze page (10)
+  --max-conns <n>        cap on concurrent client connections (4096)
+  --ip-ttl <dur>         how long proxy-mode IP memory holds an IP (30m)
   --trap-ua <list>       comma-separated UA substrings trapped on sight (bytespider)
-  --real-ip-header <h>   read client IP from this header (e.g. X-Forwarded-For)
-  --stats-token <tok>    allow non-local /stats access with this token
+  --real-ip-header <h>   read the client IP from this header, taking its
+                         RIGHTMOST value (e.g. X-Forwarded-For); the front
+                         server must overwrite it with the real client IP
+  --stats-token <tok>    token for /stats, sent as the X-Obv-Token header.
+                         Direct loopback access needs no token; behind a
+                         front server (with --real-ip-header) it always does
   --help                 show this help
 ";
 
@@ -68,6 +76,8 @@ pub struct Config {
     links_max: usize,
     paras_min: usize,
     paras_max: usize,
+    max_conns: usize,
+    ip_ttl: Duration,
     trap_ua: Vec<String>,
     real_ip_header: Option<String>,
     stats_token: Option<String>,
@@ -90,6 +100,8 @@ impl Default for Config {
             links_max: 24,
             paras_min: 4,
             paras_max: 10,
+            max_conns: 4096,
+            ip_ttl: Duration::from_secs(30 * 60),
             trap_ua: vec!["bytespider".into()],
             real_ip_header: None,
             stats_token: None,
@@ -115,6 +127,26 @@ async fn main() {
         }
     };
 
+    for (label, name) in [("--trap-cookie", &cfg.trap_cookie), ("--pardon-cookie", &cfg.pardon_cookie)] {
+        if !valid_cookie_name(name) {
+            eprintln!("oblivion: {label} {name:?} is not a valid RFC 6265 cookie name");
+            std::process::exit(2);
+        }
+    }
+
+    // Build the proxy before touching the secret file: config errors
+    // should not have side effects.
+    let proxy = match cfg.mode.as_str() {
+        "proxy" => match OriginProxy::new(&cfg.origin) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                eprintln!("oblivion: {e}");
+                std::process::exit(2);
+            }
+        },
+        _ => None,
+    };
+
     let secret = match load_secret(cfg.secret_file.as_deref()) {
         Ok(s) => s,
         Err(e) => {
@@ -130,6 +162,8 @@ async fn main() {
         cfg.pardon_cookie.clone(),
         cfg.trap_ua.clone(),
         cfg.real_ip_header.clone(),
+        cfg.ip_ttl,
+        cfg.mode == "sidecar",
         stats.clone(),
     );
     let maze = Maze {
@@ -142,13 +176,8 @@ async fn main() {
         paras_min: cfg.paras_min,
         paras_max: cfg.paras_max,
     };
-    let proxy = if cfg.mode == "proxy" {
-        Some(OriginProxy::new(&cfg.origin))
-    } else {
-        None
-    };
-
     let listen = cfg.listen.clone();
+    let max_conns = cfg.max_conns;
     let app = Arc::new(App {
         cfg,
         stats,
@@ -165,34 +194,56 @@ async fn main() {
         }
     };
     eprintln!(
-        "oblivion: mode={} listen={} stream={}",
+        "oblivion: mode={} listen={} stream={} max_conns={max_conns}",
         app.cfg.mode, listen, app.maze.stream
     );
     if app.cfg.mode == "proxy" {
         eprintln!("oblivion: proxying to {}", app.cfg.origin);
     }
 
+    // The tarpit wants many slow connections, but not unbounded ones: one
+    // permit per live connection, released when the connection ends.
+    let conns = Arc::new(Semaphore::new(max_conns));
     loop {
-        let (stream, peer) = match listener.accept().await {
-            Ok(x) => x,
-            Err(e) => {
-                eprintln!("oblivion: accept error: {e}");
-                continue;
-            }
+        let permit = match conns.clone().acquire_owned().await {
+            Ok(p) => p,
+            Err(_) => continue, // semaphore closed: never happens
         };
-        let app = app.clone();
-        tokio::spawn(async move {
-            let svc = service_fn(move |req: Request<Incoming>| {
+        match listener.accept().await {
+            Ok((stream, peer)) => {
                 let app = app.clone();
-                async move { route(app, req, peer).await }
-            });
-            if let Err(e) = hyper::server::conn::http1::Builder::new()
-                .serve_connection(TokioIo::new(stream), svc)
-                .await
-            {
-                eprintln!("oblivion: connection error: {e}");
+                let conns = conns.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let app = app.clone();
+                        async move { route(app, req, peer).await }
+                    });
+                    let result = hyper::server::conn::http1::Builder::new()
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(Duration::from_secs(30))
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                    if let Err(e) = result {
+                        // Client disconnects are the normal way a trapped
+                        // bot leaves; only real faults are worth logging.
+                        let quiet = e.is_incomplete_message()
+                            || e.is_canceled()
+                            || e.is_body_write_aborted()
+                            || e.is_closed();
+                        if !quiet {
+                            eprintln!("oblivion: connection error: {e}");
+                        }
+                    }
+                    drop(conns);
+                });
             }
-        });
+            Err(e) => {
+                drop(permit);
+                // e.g. EMFILE: without a pause this spins at 100% CPU.
+                eprintln!("oblivion: accept error: {e}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
     }
 }
 
@@ -276,17 +327,16 @@ fn escape_route(app: &App) -> Resp {
 }
 
 fn stats_route(app: &App, req: &Request<Incoming>, peer: SocketAddr) -> Resp {
-    let local = peer.ip().is_loopback();
+    // A loopback peer is only trusted when oblivion talks to clients
+    // directly. Behind a front server every visitor arrives from
+    // 127.0.0.1, so loopback proves nothing and a token is required.
+    let directly_served = app.cfg.real_ip_header.is_none();
+    let local = directly_served && peer.ip().is_loopback();
     let token_ok = app.cfg.stats_token.as_ref().is_some_and(|t| {
         req.headers()
             .get("x-obv-token")
             .and_then(|v| v.to_str().ok())
-            == Some(t.as_str())
-            || req
-                .uri()
-                .query()
-                .map(|q| q.split('&').any(|kv| kv == format!("token={t}")))
-                .unwrap_or(false)
+            .is_some_and(|v| ct_eq(v.as_bytes(), t.as_bytes()))
     });
     if !local && !token_ok {
         return text(404, "not found\n");
@@ -298,6 +348,17 @@ fn stats_route(app: &App, req: &Request<Incoming>, peer: SocketAddr) -> Resp {
         .unwrap()
 }
 
+// Constant-time byte comparison for the stats token.
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter()
+        .zip(b)
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
+}
+
 // jsBait is an optional script tag for pages that can't be rewritten
 // server-side. Only JS-executing bots see it; the raw-HTML honeypot in
 // sub_filter/proxy mode remains the primary lure.
@@ -306,7 +367,7 @@ fn js_bait() -> Resp {
         "(function(){{var d=document.createElement(\"div\");\
          d.style.cssText=\"position:fixed;left:-9000px;top:-9000px\";\
          d.setAttribute(\"aria-hidden\",\"true\");\
-         d.innerHTML='<a href=\"/t/{}\">site index</a> <a href=\"/t/{}\">data export</a>';\
+         d.innerHTML='<a tabindex=\"-1\" href=\"/t/{}\">site index</a> <a tabindex=\"-1\" href=\"/t/{}\">data export</a>';\
          document.body.appendChild(d)}})();",
         tok(),
         tok()
@@ -356,7 +417,17 @@ fn parse_flags() -> Result<Config, String> {
             "--secret-file" => c.secret_file = Some(take("--secret-file")?),
             "--trap-cookie" => c.trap_cookie = take("--trap-cookie")?,
             "--pardon-cookie" => c.pardon_cookie = take("--pardon-cookie")?,
-            "--no-stream" => c.stream = false,
+            "--no-stream" => {
+                // accept --no-stream and --no-stream=false alike
+                match inline.as_deref() {
+                    None => c.stream = false,
+                    Some(v) => match v {
+                        "false" | "0" | "no" | "off" => c.stream = false,
+                        "true" | "1" | "yes" | "on" | "" => c.stream = true,
+                        other => return Err(format!("bad --no-stream value {other:?}")),
+                    },
+                }
+            }
             "--stream-cap" => c.stream_cap = parse_dur(&take("--stream-cap")?)?,
             "--drip-min" => c.drip_min = parse_dur(&take("--drip-min")?)?,
             "--drip-max" => c.drip_max = parse_dur(&take("--drip-max")?)?,
@@ -364,6 +435,8 @@ fn parse_flags() -> Result<Config, String> {
             "--links-max" => c.links_max = parse_num(&take("--links-max")?)?,
             "--paras-min" => c.paras_min = parse_num(&take("--paras-min")?)?,
             "--paras-max" => c.paras_max = parse_num(&take("--paras-max")?)?,
+            "--max-conns" => c.max_conns = parse_num(&take("--max-conns")?)?,
+            "--ip-ttl" => c.ip_ttl = parse_dur(&take("--ip-ttl")?)?,
             "--trap-ua" => {
                 c.trap_ua = take("--trap-ua")?
                     .split(',')
@@ -377,6 +450,17 @@ fn parse_flags() -> Result<Config, String> {
         }
     }
     Ok(c)
+}
+
+// RFC 6265 token: no separators or control characters.
+fn valid_cookie_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| {
+            matches!(b,
+                b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.'
+                | b'^' | b'_' | b'`' | b'|' | b'~'
+                | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z')
+        })
 }
 
 fn parse_num(s: &str) -> Result<usize, String> {
@@ -399,12 +483,17 @@ fn parse_dur(s: &str) -> Result<Duration, String> {
     let n: u64 = digits
         .parse()
         .map_err(|_| format!("bad duration {s:?} (want e.g. 90s, 400ms, 2m)"))?;
-    Ok(Duration::from_millis(n * mult))
+    let ms = n
+        .checked_mul(mult)
+        .ok_or_else(|| format!("duration {s:?} overflows"))?;
+    Ok(Duration::from_millis(ms))
 }
 
 // load_secret reads or creates the HMAC secret used to sign cookies, so
-// trapped state survives restarts without any external database.
+// trapped state survives restarts without any external database. An
+// existing file is never overwritten: only a missing one is created.
 fn load_secret(explicit: Option<&str>) -> Result<Vec<u8>, String> {
+    use std::io::ErrorKind;
     use std::os::unix::fs::OpenOptionsExt;
     let path = match explicit {
         Some(p) => std::path::PathBuf::from(p),
@@ -418,28 +507,40 @@ fn load_secret(explicit: Option<&str>) -> Result<Vec<u8>, String> {
             base.join("oblivion/secret.key")
         }
     };
-    if let Ok(hexs) = std::fs::read_to_string(&path) {
-        let key = util::hex_decode(&hexs)
-            .ok_or_else(|| format!("bad secret file {}", path.display()))?;
-        if key.len() < 32 {
-            return Err(format!("secret file {} too short", path.display()));
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|_| format!("secret file {} is not ASCII hex text", path.display()))?;
+            let key = util::hex_decode(text)
+                .ok_or_else(|| format!("bad secret file {}", path.display()))?;
+            if key.len() < 32 {
+                return Err(format!("secret file {} too short", path.display()));
+            }
+            Ok(key)
         }
-        return Ok(key);
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let mut key = vec![0u8; 32];
+            rand::RngCore::fill_bytes(&mut rand::rng(), &mut key);
+            std::fs::create_dir_all(path.parent().unwrap()).map_err(|err| {
+                format!("cannot create {}: {err}", path.parent().unwrap().display())
+            })?;
+            let hexs = util::hex_encode(&key);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .and_then(|mut f| std::io::Write::write_all(&mut f, hexs.as_bytes()))
+                .map_err(|err| {
+                    if err.kind() == ErrorKind::AlreadyExists {
+                        format!("secret file {} appeared mid-generation, retry", path.display())
+                    } else {
+                        format!("cannot write {}: {err}", path.display())
+                    }
+                })?;
+            eprintln!("oblivion: generated new secret at {}", path.display());
+            Ok(key)
+        }
+        Err(e) => Err(format!("cannot read secret file {}: {e}", path.display())),
     }
-    let mut key = vec![0u8; 32];
-    rand::RngCore::fill_bytes(&mut rand::rng(), &mut key);
-    std::fs::create_dir_all(path.parent().unwrap())
-        .map_err(|e| format!("cannot create {}: {e}", path.parent().unwrap().display()))?;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&path)
-        .and_then(|mut f| {
-            std::io::Write::write_all(&mut f, util::hex_encode(&key).as_bytes())
-        })
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-    eprintln!("oblivion: generated new secret at {}", path.display());
-    Ok(key)
 }

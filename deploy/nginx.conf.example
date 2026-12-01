@@ -17,8 +17,9 @@ map $http_user_agent $obv_ua {
 }
 
 # 2. The signed trap cookie oblivion sets on anything that touches /t/*.
-#    Every trap value starts with "v1.". A signed, unexpired pardon cookie
-#    (issued by /t/escape) overrides the trap.
+#    Every trap value starts with "v1.". A non-empty pardon cookie (issued
+#    by /t/escape, or by the operator) exempts the trap-cookie rule; the
+#    edge only checks the prefix, the signature is verified by oblivion.
 map "$cookie_obv_trap:$cookie_obv_pardon" $obv_cookie {
     default       0;
     "~^v1\..*:$"  1;
@@ -34,11 +35,19 @@ server {
     listen 443 ssl;
     server_name example.com;
 
+    # /stats is loopback business; never expose it.
+    location = /stats {
+        return 404;
+    }
+
     # The maze itself: /t/* always goes to oblivion.
     location /t/ {
         proxy_pass http://127.0.0.1:8991;
         proxy_set_header Host $host;
+        # OVERWRITES any client-supplied X-Forwarded-For; oblivion reads
+        # the rightmost value, so this is the unspoofable client IP.
         proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_buffering off;   # let the paragraph drip reach the bot live
     }
 
     location / {
@@ -51,7 +60,8 @@ server {
         # Everyone else gets your normal site, with the invisible honeypot
         # stitched into every HTML response. These two links are bait;
         # anything that follows them has parsed your raw HTML.
-        sub_filter '</body>' '<div style="position:fixed;left:-9000px;top:-9000px" aria-hidden="true"><a href="/t/ab12cd34ef56">site index</a> <a href="/t/987654fedcba">data export</a></div></body>';
+        # tabindex="-1" keeps them out of the keyboard tab order.
+        sub_filter '</body>' '<div style="position:fixed;left:-9000px;top:-9000px" aria-hidden="true"><a tabindex="-1" href="/t/ab12cd34ef56">site index</a> <a tabindex="-1" href="/t/987654fedcba">data export</a></div></body>';
         sub_filter_once on;
         sub_filter_types text/html;
         proxy_set_header Accept-Encoding "";   # sub_filter needs plain bodies
@@ -62,9 +72,6 @@ server {
         proxy_pass http://127.0.0.1:8991;
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_buffering off;
     }
-
-    # NOTE: do not route /stats through the public server. It is
-    # loopback-only; if nginx proxied it, every remote client would look
-    # like 127.0.0.1 and the guard would pass them all.
 }

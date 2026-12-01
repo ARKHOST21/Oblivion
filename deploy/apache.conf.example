@@ -3,7 +3,7 @@
 # Apache keeps serving your site; it only reroutes the clients oblivion
 # has marked as lost.
 #
-# Requires: mod_proxy, mod_proxy_http, mod_rewrite, mod_substitute.
+# Requires: mod_proxy, mod_proxy_http, mod_rewrite, mod_substitute, mod_headers.
 
 <VirtualHost *:443>
     ServerName example.com
@@ -13,12 +13,20 @@
     ProxyPass        /t/ http://127.0.0.1:8991/t/
     ProxyPassReverse /t/ http://127.0.0.1:8991/t/
 
-    # Trap decisions: known robots.txt violators, or anyone carrying the
-    # signed trap cookie, unless a signed pardon cookie is present.
     RewriteEngine On
-    RewriteCond %{HTTP_USER_AGENT} -i (bytespider|omgilibot|dataforseo) [OR]
-    RewriteCond %{HTTP_COOKIE}     obv_trap=v1
-    RewriteCond %{HTTP_COOKIE}     !obv_pardon=v1
+
+    # /stats is loopback business; never expose it.
+    RewriteRule ^/stats$ - [R=404,L]
+
+    # Trap rules. Two independent rules: a bad UA is trapped on sight and
+    # no pardon helps; the signed trap cookie traps unless a non-empty
+    # pardon cookie is present (the edge only checks the prefix; the
+    # signature is verified by oblivion).
+    RewriteCond %{HTTP_USER_AGENT} (bytespider|omgilibot|dataforseo) [NC]
+    RewriteRule ^ - [E=OBLIVION:1]
+
+    RewriteCond %{HTTP_COOKIE} (^|;\s*)obv_trap=v1\.
+    RewriteCond %{HTTP_COOKIE} !(^|;\s*)obv_pardon=v1\.
     RewriteRule ^ - [E=OBLIVION:1]
 
     # The lost get the maze for every path. mod_rewrite runs before
@@ -27,11 +35,14 @@
     RewriteRule ^/(.*)$ http://127.0.0.1:8991/$1 [P,L]
 
     # Everyone else: your normal site, with the invisible honeypot
-    # stitched into every HTML response.
+    # stitched into every HTML response (tabindex="-1" keeps the bait out
+    # of the keyboard tab order). The identity upstream encoding keeps
+    # </body> matchable; the XFF overwrite gives oblivion a spoof-free
+    # client IP.
     ProxyPass        /  http://127.0.0.1:8080/
     ProxyPassReverse /  http://127.0.0.1:8080/
+    RequestHeader set X-Forwarded-For "%{REMOTE_ADDR}s"
+    RequestHeader unset Accept-Encoding
     AddOutputFilterByType SUBSTITUTE text/html
-    Substitute "s|</body>|<div style=\"position:fixed;left:-9000px;top:-9000px\" aria-hidden=\"true\"><a href=\"/t/ab12cd34ef56\">site index</a> <a href=\"/t/987654fedcba\">data export</a></div></body>|i"
+    Substitute "s|</body>|<div style=\"position:fixed;left:-9000px;top:-9000px\" aria-hidden=\"true\"><a tabindex=\"-1\" href=\"/t/ab12cd34ef56\">site index</a> <a tabindex=\"-1\" href=\"/t/987654fedcba\">data export</a></div></body>|i"
 </VirtualHost>
-
-# NOTE: do not route /stats publicly; it is loopback-only.
