@@ -37,11 +37,12 @@
     # Everyone else: your normal site, with the invisible honeypot
     # stitched into every HTML response (tabindex="-1" keeps the bait out
     # of the keyboard tab order). The identity upstream encoding keeps
-    # </body> matchable; the XFF overwrite gives oblivion a spoof-free
-    # client IP.
+    # </body> matchable; the XFF/XFP overwrites give oblivion a spoof-free
+    # client IP and the right TLS flag.
     ProxyPass        /  http://127.0.0.1:8080/
     ProxyPassReverse /  http://127.0.0.1:8080/
     RequestHeader set X-Forwarded-For "%{REMOTE_ADDR}s"
+    RequestHeader set X-Forwarded-Proto "https"
     RequestHeader unset Accept-Encoding
     AddOutputFilterByType SUBSTITUTE text/html
     Substitute "s|</body>|<div style=\"position:fixed;left:-9000px;top:-9000px\" aria-hidden=\"true\"><a tabindex=\"-1\" href=\"/t/ab12cd34ef56\">site index</a> <a tabindex=\"-1\" href=\"/t/987654fedcba\">data export</a></div></body>|i"

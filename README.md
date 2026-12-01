@@ -103,10 +103,13 @@ oblivion instead of the origin (or terminate TLS at nginx and proxy plain
 HTTP to oblivion).
 
 Limitations of proxy mode: plain HTTP origins only (TLS stays upstream),
-no WebSocket upgrade passthrough, and HTML responses are buffered up to
-8 MB for injection (larger HTML is streamed through untouched). The
-client's `Host` header is forwarded (plus `X-Forwarded-Host`), so
-virtual-hosted origins and absolute redirects keep working.
+and HTML responses are buffered up to 8 MB for injection (larger HTML is
+streamed through untouched). The client's `Host` header is forwarded
+(plus `X-Forwarded-Host`), and `X-Forwarded-Proto` is kept when a front
+server sets it, defaulted to `http` otherwise, so virtual-hosted origins
+and absolute redirects keep working. WebSocket upgrades are tunneled at
+the byte level: the handshake is relayed and both directions are spliced,
+so ws apps behind oblivion keep working.
 
 ### Templates (no server config at all)
 
@@ -194,6 +197,17 @@ Direct loopback access needs no token. `/health` returns `ok`.
 - `/oblivion.js` is an optional script-tag lure for headless browsers that
   execute JS. Raw-HTML scrapers never run it - that's what the injected
   links are for.
+- WebSocket upgrades are tunneled byte-for-byte in proxy mode: the raw
+  handshake goes to the origin, the 101 comes back, then both directions
+  are spliced - inside the `--max-conns` budget, like any connection.
+- `/check` verifies a pardon cookie's signature so a front server can
+  check pardons at the edge. nginx `auth_request` wiring ships in the
+  snippet (valid signed pardon -> real site, anything else -> maze);
+  Caddy can do the same with `forward_auth`, at the cost of a 403
+  instead of the maze.
+- `X-Forwarded-Proto` is forwarded when the front server sets it and
+  defaults to `http` for direct clients, so origins see the right TLS
+  story in generated URLs.
 
 ## Evasion, and why it doesn't matter
 

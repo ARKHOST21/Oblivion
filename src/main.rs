@@ -136,8 +136,9 @@ async fn main() {
 
     // Build the proxy before touching the secret file: config errors
     // should not have side effects.
+    let conns = Arc::new(Semaphore::new(cfg.max_conns));
     let proxy = match cfg.mode.as_str() {
-        "proxy" => match OriginProxy::new(&cfg.origin) {
+        "proxy" => match OriginProxy::new(&cfg.origin, conns.clone()) {
             Ok(p) => Some(p),
             Err(e) => {
                 eprintln!("oblivion: {e}");
@@ -177,7 +178,6 @@ async fn main() {
         paras_max: cfg.paras_max,
     };
     let listen = cfg.listen.clone();
-    let max_conns = cfg.max_conns;
     let app = Arc::new(App {
         cfg,
         stats,
@@ -194,8 +194,8 @@ async fn main() {
         }
     };
     eprintln!(
-        "oblivion: mode={} listen={} stream={} max_conns={max_conns}",
-        app.cfg.mode, listen, app.maze.stream
+        "oblivion: mode={} listen={} stream={} max_conns={}",
+        app.cfg.mode, listen, app.maze.stream, app.cfg.max_conns
     );
     if app.cfg.mode == "proxy" {
         eprintln!("oblivion: proxying to {}", app.cfg.origin);
@@ -203,7 +203,6 @@ async fn main() {
 
     // The tarpit wants many slow connections, but not unbounded ones: one
     // permit per live connection, released when the connection ends.
-    let conns = Arc::new(Semaphore::new(max_conns));
     loop {
         let permit = match conns.clone().acquire_owned().await {
             Ok(p) => p,
@@ -222,6 +221,7 @@ async fn main() {
                         .timer(TokioTimer::new())
                         .header_read_timeout(Duration::from_secs(30))
                         .serve_connection(TokioIo::new(stream), svc)
+                        .with_upgrades()
                         .await;
                     if let Err(e) = result {
                         // Client disconnects are the normal way a trapped
@@ -258,6 +258,7 @@ async fn handle(app: Arc<App>, req: Request<Incoming>, peer: SocketAddr) -> Resp
         "/stats" => return stats_route(&app, &req, peer),
         "/oblivion.js" => return js_bait(),
         "/t/escape" => return escape_route(&app),
+        "/check" => return check_route(&app, req),
         p if p.starts_with("/t/") => return maze_route(app, &req, peer).await,
         _ => {}
     }
@@ -313,8 +314,7 @@ async fn maze_route(app: Arc<App>, req: &Request<Incoming>, peer: SocketAddr) ->
     builder.body(body).unwrap()
 }
 
-fn escape_route(app: &App) -> Resp {
-    let mut builder = Response::builder()
+fn escape_route(app: &App) -> Resp {    let mut builder = Response::builder()
         .status(200)
         .header(CONTENT_TYPE, "text/html; charset=utf-8");
     app.trap.pardon(builder.headers_mut().unwrap());
@@ -324,6 +324,17 @@ fn escape_route(app: &App) -> Resp {
              <p>You have been pardoned and may <a href=\"/\">return</a>.</p>",
         ))
         .unwrap()
+}
+
+// /check lets a front server verify a pardon signature at the edge:
+// nginx auth_request and Caddy forward_auth send the client's cookies
+// here; 204 means "valid signed pardon", 403 means "into the maze".
+fn check_route(app: &App, req: Request<Incoming>) -> Resp {
+    if app.trap.has_valid_pardon(&req) {
+        Response::builder().status(204).body(full("")).unwrap()
+    } else {
+        text(403, "no valid pardon\n")
+    }
 }
 
 fn stats_route(app: &App, req: &Request<Incoming>, peer: SocketAddr) -> Resp {

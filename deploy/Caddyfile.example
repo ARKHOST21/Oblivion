@@ -36,6 +36,12 @@ example.com {
 		reverse_proxy 127.0.0.1:8991
 	}
 	handle @trapped {
+		# Strict mode (optional): verify the pardon signature at the edge by
+		# uncommenting the next line. On a failed check Caddy copies
+		# oblivion's 403 to the client instead of dropping them into the
+		# maze, so the tarpit loses its teeth; the default prefix check
+		# keeps the maze as the punishment.
+		# forward_auth 127.0.0.1:8991 { uri /check }
 		reverse_proxy 127.0.0.1:8991
 	}
 

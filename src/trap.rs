@@ -151,19 +151,8 @@ impl Trap {
     // cookies are authoritative; IP memory and UA substrings are heuristics.
     pub fn is_trapped(&self, req: &Request<hyper::body::Incoming>, peer: SocketAddr) -> bool {
         // A signed, unexpired pardon wins over everything.
-        for cookie in cookie_values(req) {
-            if let Some((name, value)) = &cookie {
-                if *name == self.pardon_cookie {
-                    if let Some(pl) = self.payload("pardon", value) {
-                        if pl.len() == 8 {
-                            let exp = u64::from_be_bytes(pl[..8].try_into().unwrap());
-                            if now_secs() < exp {
-                                return false;
-                            }
-                        }
-                    }
-                }
-            }
+        if self.has_valid_pardon(req) {
+            return false;
         }
         for cookie in cookie_values(req) {
             if let Some((name, value)) = &cookie {
@@ -193,6 +182,27 @@ impl Trap {
             .unwrap_or("")
             .to_lowercase();
         self.trap_ua.iter().any(|s| !s.is_empty() && ua.contains(s))
+    }
+
+    // has_valid_pardon: is there a signed, unexpired pardon cookie? Used
+    // by /check so a front server can verify a pardon at the edge
+    // (nginx auth_request, Caddy forward_auth).
+    pub fn has_valid_pardon(&self, req: &Request<hyper::body::Incoming>) -> bool {
+        for cookie in cookie_values(req) {
+            if let Some((name, value)) = &cookie {
+                if *name == self.pardon_cookie {
+                    if let Some(pl) = self.payload("pardon", value) {
+                        if pl.len() == 8 {
+                            let exp = u64::from_be_bytes(pl[..8].try_into().unwrap());
+                            if now_secs() < exp {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 
     // The client's IP. With --real-ip-header, the RIGHTMOST value wins:

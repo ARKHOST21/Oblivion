@@ -47,12 +47,13 @@ server {
         # OVERWRITES any client-supplied X-Forwarded-For; oblivion reads
         # the rightmost value, so this is the unspoofable client IP.
         proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
         proxy_buffering off;   # let the paragraph drip reach the bot live
     }
 
     location / {
-        # Anyone marked lost gets rerouted to oblivion for every path.
-        error_page 418 = @oblivion;
+        # Anyone marked lost goes to @obv_verify first.
+        error_page 418 = @obv_verify;
         if ($obv_lost) {
             return 418;
         }
@@ -68,10 +69,32 @@ server {
         proxy_pass http://127.0.0.1:8080;
     }
 
+    # Lost clients land here. Their pardon cookie, if any, is verified by
+    # oblivion itself (auth_request); a valid signed pardon frees them to
+    # the real site, anything else drops into the maze.
+    location @obv_verify {
+        auth_request /_obv_check;
+        error_page 403 = @oblivion;
+        sub_filter '</body>' '<div style="position:fixed;left:-9000px;top:-9000px" aria-hidden="true"><a tabindex="-1" href="/t/ab12cd34ef56">site index</a> <a tabindex="-1" href="/t/987654fedcba">data export</a></div></body>';
+        sub_filter_once on;
+        sub_filter_types text/html;
+        proxy_set_header Accept-Encoding "";
+        proxy_pass http://127.0.0.1:8080;
+    }
+
+    # oblivion verifies the signature: 204 = valid signed pardon, 403 = no.
+    location = /_obv_check {
+        internal;
+        proxy_pass http://127.0.0.1:8991/check;
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+    }
+
     location @oblivion {
         proxy_pass http://127.0.0.1:8991;
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
         proxy_buffering off;
     }
 }
