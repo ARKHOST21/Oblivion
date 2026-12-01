@@ -6,7 +6,7 @@
 # The three map blocks must live in the http{} context (maps cannot be
 # nested in a server{}). Everything else goes in your server{} block.
 
-# 1. Known robots.txt violators (starter list — extend from darkvisitors.com).
+# 1. Known robots.txt violators (starter list - extend from darkvisitors.com).
 #    Do NOT list polite crawlers here: Googlebot, Bingbot, DuckDuckBot,
 #    archive.org, and friends are customers, not enemies.
 map $http_user_agent $obv_ua {

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end dry run of the sidecar path — see demo/README.md.
+# End-to-end dry run of the sidecar path - see demo/README.md.
 set -euo pipefail
 cd "$(dirname "$0")"
 

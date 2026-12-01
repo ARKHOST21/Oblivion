@@ -5,7 +5,7 @@
 
 example.com {
 	# Known robots.txt violators (starter list; do NOT add polite bots like
-	# Googlebot or Bingbot — extend from darkvisitors.com instead).
+	# Googlebot or Bingbot - extend from darkvisitors.com instead).
 	@badua {
 		header_regexp UA (?i)(bytespider|omgilibot|dataforseo)
 	}
@@ -33,7 +33,7 @@ example.com {
 		# the replace-response plugin:
 		#   caddy add-package github.com/caddyserver/replace-response
 		# If you'd rather not add a plugin, skip the replace block and use
-		# the <script src="/oblivion.js"> tag in your templates instead —
+		# the <script src="/oblivion.js"> tag in your templates instead -
 		# it only catches JS-executing bots, so server-side injection is
 		# the stronger lure.
 		replace {

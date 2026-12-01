@@ -27,7 +27,7 @@ use crate::util::{full, tok, BoxError, RespBody};
 type Resp = Response<RespBody>;
 
 const USAGE: &str = "\
-oblivion — a web tarpit that feeds AI agents and bots into an endless maze
+oblivion - a web tarpit that feeds AI agents and bots into an endless maze
 
 USAGE: oblivion [FLAGS]
 
@@ -219,7 +219,7 @@ async fn handle(app: Arc<App>, req: Request<Incoming>, peer: SocketAddr) -> Resp
             }
         }
         // Sidecar: the front server only forwards lost clients here, so
-        // any path at all belongs to the maze — not just /t/*.
+        // any path at all belongs to the maze - not just /t/*.
         None => maze_route(app, &req, peer).await,
     }
 }
