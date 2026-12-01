@@ -1,0 +1,46 @@
+# ─── Oblivion sidecar wiring for Caddy ─────────────────────────────────
+# oblivion runs as a small service on 127.0.0.1:8991 (see deploy/oblivion.service).
+# Caddy keeps serving your site; it only reroutes the clients oblivion has
+# marked as lost.
+
+example.com {
+	# Known robots.txt violators (starter list; do NOT add polite bots like
+	# Googlebot or Bingbot — extend from darkvisitors.com instead).
+	@badua {
+		header_regexp UA (?i)(bytespider|omgilibot|dataforseo)
+	}
+
+	# Clients carrying oblivion's signed trap cookie, unless pardoned via
+	# /t/escape (the signed pardon cookie also starts with "v1.").
+	@trapped {
+		header_regexp Cookie obv_trap=v1\.
+		not header_regexp Cookie obv_pardon=v1\.
+	}
+
+	# The maze itself.
+	handle /t/* {
+		reverse_proxy 127.0.0.1:8991
+	}
+	handle @badua {
+		reverse_proxy 127.0.0.1:8991
+	}
+	handle @trapped {
+		reverse_proxy 127.0.0.1:8991
+	}
+
+	handle {
+		# Invisible honeypot stitched into every HTML response. This needs
+		# the replace-response plugin:
+		#   caddy add-package github.com/caddyserver/replace-response
+		# If you'd rather not add a plugin, skip the replace block and use
+		# the <script src="/oblivion.js"> tag in your templates instead —
+		# it only catches JS-executing bots, so server-side injection is
+		# the stronger lure.
+		replace {
+			"</body>" "<div style=\"position:fixed;left:-9000px;top:-9000px\" aria-hidden=\"true\"><a href=\"/t/ab12cd34ef56\">site index</a> <a href=\"/t/987654fedcba\">data export</a></div></body>"
+		}
+		reverse_proxy 127.0.0.1:8080
+	}
+
+	# NOTE: do not route /stats publicly; it is loopback-only.
+}

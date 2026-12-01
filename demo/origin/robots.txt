@@ -1,0 +1,7 @@
+# The politeness contract, encoded.
+# Well-behaved agents read this and stay out of the maze entirely.
+User-agent: *
+Disallow: /t/
+
+# (You may also list specific AI crawlers with their own rules here;
+# see darkvisitors.com for a maintained list.)

@@ -1,0 +1,34 @@
+# ─── Oblivion systemd unit ─────────────────────────────────────────────
+# Install:
+#   cargo build --release
+#   sudo cp target/release/oblivion /usr/local/bin/
+#   sudo cp deploy/oblivion.service /etc/systemd/system/
+#   sudo systemctl enable --now oblivion
+#
+# The example runs in sidecar mode. For proxy mode, change the ExecStart:
+#   --mode proxy --origin http://127.0.0.1:8080
+# (then point nginx/caddy/apache at oblivion instead of the origin, or run
+# oblivion alone with TLS terminated upstream of it).
+
+[Unit]
+Description=Oblivion web tarpit
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/oblivion \
+    --listen 127.0.0.1:8991 \
+    --mode sidecar \
+    --real-ip-header X-Forwarded-For \
+    --secret-file /var/lib/oblivion/secret.key
+Restart=on-failure
+RestartSec=5
+DynamicUser=yes
+StateDirectory=oblivion
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

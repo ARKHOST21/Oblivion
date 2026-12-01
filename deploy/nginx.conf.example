@@ -1,0 +1,70 @@
+# ─── Oblivion sidecar wiring for nginx ─────────────────────────────────
+# oblivion runs as a small service on 127.0.0.1:8991 (see deploy/oblivion.service).
+# nginx keeps serving your site exactly as before; it only reroutes the
+# clients oblivion has marked as lost.
+#
+# The three map blocks must live in the http{} context (maps cannot be
+# nested in a server{}). Everything else goes in your server{} block.
+
+# 1. Known robots.txt violators (starter list — extend from darkvisitors.com).
+#    Do NOT list polite crawlers here: Googlebot, Bingbot, DuckDuckBot,
+#    archive.org, and friends are customers, not enemies.
+map $http_user_agent $obv_ua {
+    default       0;
+    ~*bytespider  1;
+    ~*omgilibot   1;
+    ~*dataforseo  1;
+}
+
+# 2. The signed trap cookie oblivion sets on anything that touches /t/*.
+#    Every trap value starts with "v1.". A signed, unexpired pardon cookie
+#    (issued by /t/escape) overrides the trap.
+map "$cookie_obv_trap:$cookie_obv_pardon" $obv_cookie {
+    default       0;
+    "~^v1\..*:$"  1;
+}
+
+# 3. Lost = suspicious UA or trap cookie.
+map "$obv_ua$obv_cookie" $obv_lost {
+    default  0;
+    ~1       1;
+}
+
+server {
+    listen 443 ssl;
+    server_name example.com;
+
+    # The maze itself: /t/* always goes to oblivion.
+    location /t/ {
+        proxy_pass http://127.0.0.1:8991;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+    }
+
+    location / {
+        # Anyone marked lost gets rerouted to oblivion for every path.
+        error_page 418 = @oblivion;
+        if ($obv_lost) {
+            return 418;
+        }
+
+        # Everyone else gets your normal site, with the invisible honeypot
+        # stitched into every HTML response. These two links are bait;
+        # anything that follows them has parsed your raw HTML.
+        sub_filter '</body>' '<div style="position:fixed;left:-9000px;top:-9000px" aria-hidden="true"><a href="/t/ab12cd34ef56">site index</a> <a href="/t/987654fedcba">data export</a></div></body>';
+        sub_filter_once on;
+        sub_filter_types text/html;
+        proxy_set_header Accept-Encoding "";   # sub_filter needs plain bodies
+        proxy_pass http://127.0.0.1:8080;
+    }
+
+    location @oblivion {
+        proxy_pass http://127.0.0.1:8991;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+    }
+
+    # NOTE: do not route /stats through the public server. It is
+    # loopback-only; if nginx proxied it, every remote client would look
+    # like 127.0.0.1 and the guard would pass them all.
+}

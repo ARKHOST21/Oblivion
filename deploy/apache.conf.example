@@ -1,0 +1,37 @@
+# ─── Oblivion sidecar wiring for Apache ────────────────────────────────
+# oblivion runs as a small service on 127.0.0.1:8991 (see deploy/oblivion.service).
+# Apache keeps serving your site; it only reroutes the clients oblivion
+# has marked as lost.
+#
+# Requires: mod_proxy, mod_proxy_http, mod_rewrite, mod_substitute.
+
+<VirtualHost *:443>
+    ServerName example.com
+    ProxyPreserveHost On
+
+    # The maze itself: /t/* always goes to oblivion.
+    ProxyPass        /t/ http://127.0.0.1:8991/t/
+    ProxyPassReverse /t/ http://127.0.0.1:8991/t/
+
+    # Trap decisions: known robots.txt violators, or anyone carrying the
+    # signed trap cookie, unless a signed pardon cookie is present.
+    RewriteEngine On
+    RewriteCond %{HTTP_USER_AGENT} -i (bytespider|omgilibot|dataforseo) [OR]
+    RewriteCond %{HTTP_COOKIE}     obv_trap=v1
+    RewriteCond %{HTTP_COOKIE}     !obv_pardon=v1
+    RewriteRule ^ - [E=OBLIVION:1]
+
+    # The lost get the maze for every path. mod_rewrite runs before
+    # ProxyPass, so this wins over the origin rule below.
+    RewriteCond %{ENV:OBLIVION} =1
+    RewriteRule ^/(.*)$ http://127.0.0.1:8991/$1 [P,L]
+
+    # Everyone else: your normal site, with the invisible honeypot
+    # stitched into every HTML response.
+    ProxyPass        /  http://127.0.0.1:8080/
+    ProxyPassReverse /  http://127.0.0.1:8080/
+    AddOutputFilterByType SUBSTITUTE text/html
+    Substitute "s|</body>|<div style=\"position:fixed;left:-9000px;top:-9000px\" aria-hidden=\"true\"><a href=\"/t/ab12cd34ef56\">site index</a> <a href=\"/t/987654fedcba\">data export</a></div></body>|i"
+</VirtualHost>
+
+# NOTE: do not route /stats publicly; it is loopback-only.
