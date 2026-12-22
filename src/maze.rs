@@ -65,7 +65,18 @@ impl Maze {
             sb.push_str("</p>");
         }
         sb.push_str("</main><footer><ul>");
-        let links = self.links_min + rand_range(self.links_max.saturating_sub(self.links_min) + 1);
+        sb.push_str(&self.links_html());
+        sb.push_str("</ul></footer><!-- there is no exit but time --></body></html>");
+        sb
+    }
+
+    // Link items shared by finite pages and streamed head chunks. If
+    // links_max is below links_min, use links_min links.
+    fn links_html(&self) -> String {
+        let max = self.links_max.max(self.links_min);
+        let span = max.saturating_sub(self.links_min).saturating_add(1);
+        let links = self.links_min + rand_range(span);
+        let mut sb = String::with_capacity(links.saturating_mul(96));
         for _ in 0..links {
             sb.push_str("<li><a href=\"/t/");
             sb.push_str(&tok());
@@ -73,7 +84,6 @@ impl Maze {
             sb.push_str(&phrase(2 + rand_range(4)));
             sb.push_str("</a></li>");
         }
-        sb.push_str("</ul></footer><!-- there is no exit but time --></body></html>");
         sb
     }
 
@@ -85,9 +95,11 @@ impl Maze {
              </head><body><main><h1>{}</h1>\
              <p><em>Note for well-behaved agents: this path is a tarpit for \
              crawlers that ignore robots.txt. Polite visitors never see it. \
-             If you are stuck here, contact the site operator.</em></p>",
+             If you are stuck here, contact the site operator.</em></p>\
+             <nav><ul>{}</ul></nav>",
             title(),
-            title()
+            title(),
+            self.links_html()
         )
     }
 

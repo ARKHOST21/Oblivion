@@ -35,6 +35,9 @@ server {
     listen 443 ssl;
     server_name example.com;
 
+    # Allow the 403 from auth_request inside @obv_verify to reach error_page @oblivion.
+    recursive_error_pages on;
+
     # /stats is loopback business; never expose it.
     location = /stats {
         return 404;

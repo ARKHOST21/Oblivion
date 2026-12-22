@@ -20,7 +20,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::sync::Semaphore;
 
 use crate::maze::Maze;
-use crate::proxy::OriginProxy;
+use crate::proxy::{ConnPermit, OriginProxy};
 use crate::stats::Stats;
 use crate::trap::Trap;
 use crate::util::{full, tok, BoxError, RespBody};
@@ -211,11 +211,15 @@ async fn main() {
         match listener.accept().await {
             Ok((stream, peer)) => {
                 let app = app.clone();
-                let conns = conns.clone();
+                let permit_slot = Arc::new(std::sync::Mutex::new(Some(permit)));
                 tokio::spawn(async move {
-                    let svc = service_fn(move |req: Request<Incoming>| {
+                    let svc = service_fn(move |mut req: Request<Incoming>| {
                         let app = app.clone();
-                        async move { route(app, req, peer).await }
+                        let permit_slot = permit_slot.clone();
+                        async move {
+                            req.extensions_mut().insert(ConnPermit(permit_slot));
+                            route(app, req, peer).await
+                        }
                     });
                     let result = hyper::server::conn::http1::Builder::new()
                         .timer(TokioTimer::new())
@@ -229,12 +233,19 @@ async fn main() {
                         let quiet = e.is_incomplete_message()
                             || e.is_canceled()
                             || e.is_body_write_aborted()
-                            || e.is_closed();
+                            || e.is_closed()
+                            || quiet_connection_error(&e);
                         if !quiet {
-                            eprintln!("oblivion: connection error: {e}");
+                            let mut msg = format!("oblivion: connection error: {e}");
+                            let mut source = std::error::Error::source(&e);
+                            while let Some(err) = source {
+                                msg.push_str(": ");
+                                msg.push_str(&err.to_string());
+                                source = err.source();
+                            }
+                            eprintln!("{msg}");
                         }
                     }
-                    drop(conns);
                 });
             }
             Err(e) => {
@@ -249,6 +260,49 @@ async fn main() {
 
 async fn route(app: Arc<App>, req: Request<Incoming>, peer: SocketAddr) -> Result<Resp, Infallible> {
     Ok(handle(app, req, peer).await)
+}
+
+fn is_prefetch(req: &Request<Incoming>) -> bool {
+    ["sec-purpose", "purpose", "x-moz"].iter().any(|name| {
+        req.headers().get_all(*name).iter().any(|value| {
+            value
+                .to_str()
+                .ok()
+                .is_some_and(|s| s.to_ascii_lowercase().contains("prefetch"))
+        })
+    })
+}
+
+// Client resets and header timeouts are normal ways connections end; only
+// real faults are worth logging.
+fn quiet_connection_error(e: &hyper::Error) -> bool {
+    if e.is_timeout() {
+        return true;
+    }
+    let mut source = std::error::Error::source(e);
+    while let Some(err) = source {
+        if let Some(hyper_err) = err.downcast_ref::<hyper::Error>() {
+            if hyper_err.is_timeout() {
+                return true;
+            }
+        }
+        if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+            use std::io::ErrorKind;
+            if matches!(
+                io_err.kind(),
+                ErrorKind::ConnectionReset
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::NotConnected
+                    | ErrorKind::UnexpectedEof
+                    | ErrorKind::TimedOut
+            ) {
+                return true;
+            }
+        }
+        source = err.source();
+    }
+    false
 }
 
 async fn handle(app: Arc<App>, req: Request<Incoming>, peer: SocketAddr) -> Resp {
@@ -284,13 +338,18 @@ async fn maze_route(app: Arc<App>, req: &Request<Incoming>, peer: SocketAddr) ->
     {
         let hm = builder.headers_mut().unwrap();
         Maze::headers(hm);
-        app.trap.mark(hm, &ip);
+        if !is_prefetch(req) {
+            app.trap.mark(hm, &ip);
+        }
     }
 
     let body: RespBody = if app.maze.stream {
         app.stats.streamed.fetch_add(1, Ordering::Relaxed);
         app.stats.active_streams.fetch_add(1, Ordering::Relaxed);
         let head = app.maze.stream_head();
+        app.stats
+            .bytes_sent
+            .fetch_add(head.len() as u64, Ordering::Relaxed);
         let drip = app.maze.drip_stream(app.stats.clone());
         let body_stream = futures_util::StreamExt::chain(
             futures_util::stream::iter(vec![Ok::<_, BoxError>(hyper::body::Frame::data(
@@ -429,12 +488,13 @@ fn parse_flags() -> Result<Config, String> {
             "--trap-cookie" => c.trap_cookie = take("--trap-cookie")?,
             "--pardon-cookie" => c.pardon_cookie = take("--pardon-cookie")?,
             "--no-stream" => {
-                // accept --no-stream and --no-stream=false alike
+                // --no-stream and --no-stream=true disable streaming;
+                // --no-stream=false keeps streaming on.
                 match inline.as_deref() {
                     None => c.stream = false,
                     Some(v) => match v {
-                        "false" | "0" | "no" | "off" => c.stream = false,
-                        "true" | "1" | "yes" | "on" | "" => c.stream = true,
+                        "false" | "0" | "no" | "off" => c.stream = true,
+                        "true" | "1" | "yes" | "on" | "" => c.stream = false,
                         other => return Err(format!("bad --no-stream value {other:?}")),
                     },
                 }

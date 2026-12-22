@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use futures_util::StreamExt;
 use http_body_util::BodyExt;
@@ -15,7 +15,7 @@ use hyper_util::client::legacy::{connect::HttpConnector, Client};
 use hyper_util::rt::TokioExecutor;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::stats::Stats;
 use crate::util::{full, tok, BoxError, RespBody};
@@ -33,11 +33,15 @@ const RESPONSE_HEAD_MAX: usize = 64 * 1024;
 const X_FORWARDED_HOST: &str = "x-forwarded-host";
 const X_FORWARDED_PROTO: &str = "x-forwarded-proto";
 
+// ConnPermit carries a connection's existing semaphore permit to an
+// upgraded tunnel so it can keep the permit instead of taking a second one.
+#[derive(Clone)]
+pub struct ConnPermit(pub Arc<Mutex<Option<OwnedSemaphorePermit>>>);
+
 pub struct OriginProxy {
     client: Client<HttpConnector, Incoming>,
     origin_authority: String,
-    // upgraded connections escape serve_connection's lifetime, so the
-    // tunnel takes its own permit to stay inside the connection budget
+    // fallback if a tunnel request somehow arrives without a ConnPermit
     conns: Arc<Semaphore>,
 }
 
@@ -274,6 +278,7 @@ impl OriginProxy {
         peer: SocketAddr,
         stats: Arc<Stats>,
     ) -> Response<RespBody> {
+        let permit_slot = req.extensions().get::<ConnPermit>().map(|p| p.0.clone());
         let raw = match self.tunnel_request_bytes(req, peer) {
             Ok(r) => r,
             Err(e) => return tunnel_error(&e),
@@ -332,8 +337,17 @@ impl OriginProxy {
         }
         let conns = self.conns.clone();
         tokio::spawn(async move {
-            // keep the tunnel inside the connection budget
-            let _permit = conns.acquire_owned().await.ok();
+            // keep the tunnel inside the connection budget: take over the
+            // connection's permit if available, keeping the count exact
+            let slot_permit = permit_slot
+                .and_then(|slot| slot.lock().ok().and_then(|mut guard| guard.take()));
+            let _permit = match slot_permit {
+                Some(permit) => permit,
+                None => match conns.acquire_owned().await {
+                    Ok(permit) => permit,
+                    Err(_) => return,
+                },
+            };
             let upgraded = match upgrade.await {
                 Ok(io) => io,
                 Err(_) => return,
@@ -371,12 +385,32 @@ impl OriginProxy {
             .get(HOST)
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
+        let host = client_host
+            .clone()
+            .unwrap_or_else(|| self.origin_authority.clone());
+        let xfp = parts
+            .headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "http".to_string());
+        let mut xff_parts: Vec<String> = parts
+            .headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        xff_parts.push(peer.ip().to_string());
+        let xff = xff_parts.join(", ");
         let mut raw = format!("{} {} HTTP/1.1\r\n", parts.method, pq);
         for (k, v) in parts.headers.iter() {
             if matches!(
                 k.as_str(),
                 "host" | "keep-alive" | "proxy-connection" | "proxy-authenticate"
                     | "proxy-authorization" | "te" | "transfer-encoding" | "content-length"
+                    | "x-forwarded-for" | "x-forwarded-host" | "x-forwarded-proto"
             ) {
                 continue; // Connection and Upgrade are deliberately kept
             }
@@ -384,16 +418,10 @@ impl OriginProxy {
                 raw.push_str(&format!("{}: {}\r\n", k, val));
             }
         }
-        let host = client_host
-            .clone()
-            .unwrap_or_else(|| self.origin_authority.clone());
         raw.push_str(&format!("Host: {host}\r\n"));
-        raw.push_str(&format!(
-            "X-Forwarded-For: {}\r\n",
-            peer.ip()
-        ));
+        raw.push_str(&format!("X-Forwarded-For: {xff}\r\n"));
         raw.push_str(&format!("X-Forwarded-Host: {host}\r\n"));
-        raw.push_str(&format!("X-Forwarded-Proto: http\r\n"));
+        raw.push_str(&format!("X-Forwarded-Proto: {xfp}\r\n"));
         raw.push_str("\r\n");
         Ok(raw.into_bytes())
     }

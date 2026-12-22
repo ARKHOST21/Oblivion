@@ -39,8 +39,8 @@ trap.
 3. **Keep.** Your front server sees the trap cookie and routes *every*
    request that client makes - `/about`, `/images`, anything - to oblivion.
 4. **Punish.** Endless streamed word-salad pages, no `</body>` ever, one
-   paragraph at a time, `noindex` everywhere. Their crawler pool and
-   timeouts do the rest.
+   paragraph at a time, a fresh list of maze links in the head chunk,
+   `noindex` everywhere. Their crawler pool and timeouts do the rest.
 
 Polite crawlers (Googlebot & co.) never see the bait and never carry the
 cookie, so they always get the real site. A human who somehow stumbles in
@@ -54,6 +54,18 @@ operator shares it with any human who gets caught.
 cargo build --release
 # → target/release/oblivion
 ```
+
+## Testing
+
+```
+cargo test
+```
+
+The integration tests in `tests/` start the built binary on a free loopback
+port with a temporary secret file and drive it over plain `TcpStream`. They
+cover `--max-conns` enforcement, `--no-stream` flag values, streamed head
+links and byte counts, WebSocket forwarded headers, and prefetch cookie
+handling.
 
 ## Deployment
 
@@ -135,7 +147,7 @@ oblivion --help
 | `--no-stream` | off | serve finite maze pages instead of endless streams |
 | `--stream-cap` | `90s` | max duration of one streamed response |
 | `--drip-min/--drip-max` | `80ms`/`400ms` | pause between streamed paragraphs |
-| `--links-min/--links-max` | `8`/`24` | maze links per page |
+| `--links-min/--links-max` | `8`/`24` | maze links per page, including the streamed head chunk |
 | `--paras-min/--paras-max` | `4`/`10` | paragraphs per page |
 | `--trap-ua` | `bytespider` | UA substrings trapped on sight (comma list) |
 | `--max-conns` | `4096` | cap on concurrent client connections |
@@ -194,6 +206,9 @@ Direct loopback access needs no token. `/health` returns `ok`.
 - Cookie values are verified, not just pattern-matched, in proxy mode; in
   sidecar mode the front server routes on the `v1.` prefix, which is fine:
   a bot that forges its own trap cookie is volunteering.
+- Browser prefetch requests (`Sec-Purpose`, `Purpose`, or `X-Moz` containing
+  `prefetch`, case-insensitive) still get the maze, but no trap cookie is set
+  and no IP memory is written, so speculative prefetching cannot trap a human.
 - `/oblivion.js` is an optional script-tag lure for headless browsers that
   execute JS. Raw-HTML scrapers never run it - that's what the injected
   links are for.
