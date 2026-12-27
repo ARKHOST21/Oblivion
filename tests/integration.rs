@@ -1,4 +1,4 @@
-use std::io::{ErrorKind, Read, Write};
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -227,33 +227,67 @@ fn max_conns_limits_live_connections() {
     let chunks = read_chunked_chunks(&mut first, rest, 1);
     assert!(!chunks.is_empty());
 
-    let mut second = connect(server.port);
-    second
-        .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        .unwrap();
-    second
-        .set_read_timeout(Some(Duration::from_millis(300)))
-        .unwrap();
-    let mut buf = [0u8; 256];
-    match second.read(&mut buf) {
-        Ok(0) => panic!("second connection closed without a response"),
-        Ok(n) => panic!("second connection got {n} bytes while the stream was open"),
-        Err(e)
-            if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-        Err(e) => panic!("unexpected second connection read error: {e}"),
+    // Full: a new visitor is refused at once, without a trap cookie, and the
+    // connection is closed.
+    let ask = |path: &str| {
+        let mut conn = connect(server.port);
+        conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        conn.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+            .unwrap();
+        let (head, rest) = read_until_headers(&mut conn);
+        let body = read_to_eof(&mut conn, rest);
+        (head, String::from_utf8_lossy(&body).into_owned())
+    };
+    for path in ["/t/second", "/any/page"] {
+        let (head, body) = ask(path);
+        assert!(head.starts_with("HTTP/1.1 503"), "{path}: {head}");
+        assert_eq!(header_value(&head, "retry-after").as_deref(), Some("60"));
+        assert!(header_value(&head, "set-cookie").is_none(), "{head}");
+        assert_eq!(body, "busy\n");
     }
+    // What the front server and the operator ask for still works.
+    assert_eq!(ask("/health").1, "ok\n");
+    assert!(ask("/check").0.starts_with("HTTP/1.1 403"));
+    assert!(ask("/t/escape").0.starts_with("HTTP/1.1 200"));
 
+    // The open stream was not disturbed, and its place is free again after it.
+    let more = read_chunked_chunks(&mut first, Vec::new(), 1);
+    assert!(!more.is_empty());
     drop(first);
-    second
-        .set_read_timeout(Some(Duration::from_secs(5)))
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut next = connect(server.port);
+        next.write_all(b"GET /t/next HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let (head, _) = read_until_headers(&mut next);
+        if head.starts_with("HTTP/1.1 200") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the place was never freed: {head}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn connections_that_send_nothing_cannot_block_refusals() {
+    let server = start_server(&["--max-conns", "1", "--stream-cap", "30s"]);
+    let mut first = connect(server.port);
+    first
+        .write_all(b"GET /t/open HTTP/1.1\r\nHost: localhost\r\n\r\n")
         .unwrap();
-    let (head, rest) = read_until_headers(&mut second);
-    assert!(
-        head.starts_with("HTTP/1.1 200"),
-        "second connection should get a response after the stream closes: {head}"
-    );
-    let body = read_to_eof(&mut second, rest);
-    assert_eq!(String::from_utf8_lossy(&body), "ok\n");
+    let (head, _) = read_until_headers(&mut first);
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+
+    // More silent connections than there are places to refuse from: the rest
+    // are closed, and after the short header timeout refusals work again.
+    let silent: Vec<TcpStream> = (0..300).map(|_| connect(server.port)).collect();
+    std::thread::sleep(Duration::from_secs(7));
+    let mut next = connect(server.port);
+    next.write_all(b"GET /check HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    let (head, _) = read_until_headers(&mut next);
+    assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+    drop(silent);
 }
 
 #[test]

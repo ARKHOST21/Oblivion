@@ -150,7 +150,7 @@ oblivion --help
 | `--links-min/--links-max` | `8`/`24` | maze links per page, including the streamed head chunk |
 | `--paras-min/--paras-max` | `4`/`10` | paragraphs per page |
 | `--trap-ua` | `bytespider` | UA substrings trapped on sight (comma list) |
-| `--max-conns` | `4096` | cap on concurrent client connections |
+| `--max-conns` | `4096` | cap on concurrent client connections; over it, visitors get a 503 at once |
 | `--ip-ttl` | `30m` | how long proxy-mode IP memory holds an IP |
 | `--real-ip-header` | - | e.g. `X-Forwarded-For` when behind a proxy; rightmost value wins |
 | `--stats-token` | - | `/stats` token, sent as the `X-Obv-Token` header; behind a front server it is always required |

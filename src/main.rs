@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use http_body_util::BodyExt as _;
 use hyper::body::{Bytes, Incoming};
-use hyper::header::CONTENT_TYPE;
+use hyper::header::{HeaderValue, CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
 use hyper::service::service_fn;
 use hyper::{Request, Response};
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -26,6 +26,13 @@ use crate::trap::Trap;
 use crate::util::{full, tok, BoxError, RespBody};
 
 type Resp = Response<RespBody>;
+
+// Connections over --max-conns that may be open at once, only to be told so:
+// they get a 503 (or an answer from a service route) and are closed. Beyond
+// this many, a new connection is closed without a word.
+const OVERFLOW_CONNS: usize = 256;
+// How long a connection over the cap may take to send its request.
+const OVERFLOW_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 
 const USAGE: &str = "\
 oblivion - a web tarpit that feeds AI agents and bots into an endless maze
@@ -48,7 +55,8 @@ USAGE: oblivion [FLAGS]
   --links-max <n>        max maze links per page (24)
   --paras-min <n>        min paragraphs per maze page (4)
   --paras-max <n>        max paragraphs per maze page (10)
-  --max-conns <n>        cap on concurrent client connections (4096)
+  --max-conns <n>        cap on concurrent client connections (4096); over
+                         it, visitors get a 503 at once instead of waiting
   --ip-ttl <dur>         how long proxy-mode IP memory holds an IP (30m)
   --trap-ua <list>       comma-separated UA substrings trapped on sight (bytespider)
   --real-ip-header <h>   read the client IP from this header, taking its
@@ -202,14 +210,21 @@ async fn main() {
     }
 
     // The tarpit wants many slow connections, but not unbounded ones: one
-    // permit per live connection, released when the connection ends.
+    // permit per live connection, released when the connection ends. Over the
+    // cap a connection is refused, never left waiting: a front server would
+    // hold its own two connections for each one that waits here, and pardon
+    // checks would hang with them.
+    let overflow = Arc::new(Semaphore::new(OVERFLOW_CONNS));
     loop {
-        let permit = match conns.clone().acquire_owned().await {
-            Ok(p) => p,
-            Err(_) => continue, // semaphore closed: never happens
-        };
         match listener.accept().await {
             Ok((stream, peer)) => {
+                let (permit, full_up) = match conns.clone().try_acquire_owned() {
+                    Ok(p) => (p, false),
+                    Err(_) => match overflow.clone().try_acquire_owned() {
+                        Ok(p) => (p, true),
+                        Err(_) => continue, // dropping the stream closes it
+                    },
+                };
                 let app = app.clone();
                 let permit_slot = Arc::new(std::sync::Mutex::new(Some(permit)));
                 tokio::spawn(async move {
@@ -217,13 +232,21 @@ async fn main() {
                         let app = app.clone();
                         let permit_slot = permit_slot.clone();
                         async move {
+                            if full_up && !is_service_route(req.uri().path()) {
+                                return Ok(busy());
+                            }
                             req.extensions_mut().insert(ConnPermit(permit_slot));
                             route(app, req, peer).await
                         }
                     });
                     let result = hyper::server::conn::http1::Builder::new()
                         .timer(TokioTimer::new())
-                        .header_read_timeout(Duration::from_secs(30))
+                        .keep_alive(!full_up)
+                        .header_read_timeout(if full_up {
+                            OVERFLOW_HEADER_TIMEOUT
+                        } else {
+                            Duration::from_secs(30)
+                        })
                         .serve_connection(TokioIo::new(stream), svc)
                         .with_upgrades()
                         .await;
@@ -249,7 +272,6 @@ async fn main() {
                 });
             }
             Err(e) => {
-                drop(permit);
                 // e.g. EMFILE: without a pause this spins at 100% CPU.
                 eprintln!("oblivion: accept error: {e}");
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -303,6 +325,24 @@ fn quiet_connection_error(e: &hyper::Error) -> bool {
         source = err.source();
     }
     false
+}
+
+// Short answers that must work when the tarpit is full: a front server
+// checks pardons on /check for people who are not bots.
+fn is_service_route(path: &str) -> bool {
+    matches!(
+        path,
+        "/health" | "/stats" | "/check" | "/t/escape" | "/oblivion.js"
+    )
+}
+
+// The answer over --max-conns. No trap cookie: nobody was served the maze.
+fn busy() -> Resp {
+    let mut resp = text(503, "busy\n");
+    let h = resp.headers_mut();
+    h.insert(RETRY_AFTER, HeaderValue::from_static("60"));
+    h.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
 }
 
 async fn handle(app: Arc<App>, req: Request<Incoming>, peer: SocketAddr) -> Resp {
